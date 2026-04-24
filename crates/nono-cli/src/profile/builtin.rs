@@ -206,6 +206,52 @@ mod tests {
     }
 
     #[test]
+    fn test_get_builtin_pi() {
+        let profile = get_builtin("pi").expect("Profile not found");
+        assert_eq!(profile.meta.name, "pi");
+        assert_eq!(profile.workdir.access, WorkdirAccess::ReadWrite);
+        assert!(profile.interactive);
+        assert!(!profile.network.block);
+        assert!(profile.network.resolved_network_profile().is_none());
+        assert!(profile.network.allow_domain.is_empty());
+        assert!(profile.network.open_port.is_empty());
+        assert!(profile.open_urls.is_none());
+        assert_eq!(profile.allow_launch_services, None);
+        assert!(profile
+            .filesystem
+            .allow
+            .contains(&"$HOME/.config/pi".to_string()));
+        assert!(profile
+            .filesystem
+            .allow
+            .contains(&"$HOME/.cache/pi".to_string()));
+        assert!(profile
+            .filesystem
+            .read
+            .contains(&"$HOME/.agents".to_string()));
+        assert!(profile
+            .security
+            .groups
+            .contains(&"node_runtime".to_string()));
+        assert!(profile
+            .security
+            .groups
+            .contains(&"python_runtime".to_string()));
+        assert!(profile
+            .security
+            .groups
+            .contains(&"rust_runtime".to_string()));
+        assert!(profile
+            .security
+            .groups
+            .contains(&"unlink_protection".to_string()));
+        assert_eq!(
+            profile.rollback.exclude_patterns,
+            vec!["node_modules", ".next", "__pycache__", "target"]
+        );
+    }
+
+    #[test]
     fn test_get_builtin_swival() {
         let profile = get_builtin("swival").expect("Profile not found");
         assert_eq!(profile.meta.name, "swival");
@@ -241,6 +287,7 @@ mod tests {
         assert!(profiles.contains(&"codex".to_string()));
         assert!(profiles.contains(&"openclaw".to_string()));
         assert!(profiles.contains(&"opencode".to_string()));
+        assert!(profiles.contains(&"pi".to_string()));
         assert!(profiles.contains(&"swival".to_string()));
     }
 
@@ -347,7 +394,7 @@ mod tests {
 
     #[test]
     fn test_linux_interactive_profiles_include_sysfs_but_not_runtime_state_or_temp() {
-        for name in ["claude-code", "codex", "opencode", "swival"] {
+        for name in ["claude-code", "codex", "opencode", "pi", "swival"] {
             let profile = get_builtin(name).expect("Profile not found");
             assert!(
                 !profile

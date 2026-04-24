@@ -2322,6 +2322,7 @@ mod tests {
         assert!(profiles.contains(&"codex".to_string()));
         assert!(profiles.contains(&"openclaw".to_string()));
         assert!(profiles.contains(&"opencode".to_string()));
+        assert!(profiles.contains(&"pi".to_string()));
     }
 
     #[test]
