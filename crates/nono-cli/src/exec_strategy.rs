@@ -1399,7 +1399,7 @@ fn wait_for_child_with_pty(
         let in_band_detach_requested = pty.take_detach_request();
         handle_pty_detach_request(Some(pty), pause_requested, in_band_detach_requested);
 
-        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+        match waitpid(child, Some(supervisor_poll_wait_flags())) {
             Ok(WaitStatus::StillAlive) => {
                 if let Some((deadline, timeout_cfg)) = startup_deadline {
                     let has_output = pty.has_observed_output();
@@ -1421,7 +1421,7 @@ fn wait_for_child_with_pty(
                 continue;
             }
             Ok(WaitStatus::Stopped(_, sig)) => {
-                debug!("Child stopped by signal {}, keeping supervisor alive", sig);
+                handle_child_stopped(child, sig, Some(pty));
                 continue;
             }
             Ok(WaitStatus::Continued(_)) => {
@@ -1439,6 +1439,50 @@ fn wait_for_child_with_pty(
     wait_for_child(child)
 }
 
+fn handle_child_stopped(child: Pid, sig: Signal, pty: Option<&mut crate::pty_proxy::PtyProxy>) {
+    if !is_job_control_stop_signal(sig) {
+        debug!("Child stopped by signal {}, keeping supervisor alive", sig);
+        return;
+    }
+
+    debug!(
+        "Child stopped by job-control signal {}; suspending supervisor",
+        sig
+    );
+
+    match pty {
+        Some(pty) => {
+            let resume_terminal = pty.pause_terminal_for_prompt();
+            suspend_self_for_job_control(sig);
+            if resume_terminal {
+                pty.resume_terminal_after_prompt();
+            }
+        }
+        None => suspend_self_for_job_control(sig),
+    }
+
+    let _ = signal::kill(child, Signal::SIGCONT);
+}
+
+fn is_job_control_stop_signal(sig: Signal) -> bool {
+    matches!(sig, Signal::SIGTSTP | Signal::SIGTTIN | Signal::SIGTTOU)
+}
+
+fn supervisor_poll_wait_flags() -> WaitPidFlag {
+    WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED
+}
+
+fn suspend_self_for_job_control(sig: Signal) {
+    // If the child consumed a job-control key in raw/cbreak mode and stopped
+    // itself, the supervisor did not receive the terminal-generated stop signal.
+    // Raise the same signal explicitly so the shell observes the whole
+    // `nono run ...` job as stopped for the same reason as the child.
+    unsafe {
+        let _ = signal::signal(sig, signal::SigHandler::SigDfl);
+        libc::raise(sig as libc::c_int);
+    }
+}
+
 fn wait_for_child_with_startup_timeout(
     child: Pid,
     startup_timeout: Option<StartupTimeoutConfig<'_>>,
@@ -1447,7 +1491,7 @@ fn wait_for_child_with_startup_timeout(
     let mut startup_prompted = false;
 
     loop {
-        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+        match waitpid(child, Some(supervisor_poll_wait_flags())) {
             Ok(WaitStatus::StillAlive) => {
                 if let Some((deadline, timeout_cfg)) = startup_deadline {
                     if Instant::now() >= deadline && !startup_prompted {
@@ -1459,6 +1503,12 @@ fn wait_for_child_with_startup_timeout(
                     }
                 }
                 std::thread::sleep(Duration::from_millis(200));
+            }
+            Ok(WaitStatus::Stopped(_, sig)) => {
+                handle_child_stopped(child, sig, None);
+            }
+            Ok(WaitStatus::Continued(_)) => {
+                debug!("Child continued, keeping supervisor alive");
             }
             Ok(status) => return Ok(status),
             Err(nix::errno::Errno::EINTR) => continue,
@@ -1875,7 +1925,7 @@ fn run_supervisor_loop(
             in_band_detach_requested,
         );
 
-        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+        match waitpid(child, Some(supervisor_poll_wait_flags())) {
             Ok(WaitStatus::StillAlive) => {
                 if let Some((deadline, timeout_cfg)) = startup_deadline {
                     let has_output = pty.as_ref().is_some_and(|p| p.has_observed_output());
@@ -1896,7 +1946,7 @@ fn run_supervisor_loop(
                 continue;
             }
             Ok(WaitStatus::Stopped(_, sig)) => {
-                debug!("Child stopped by signal {}, keeping supervisor alive", sig);
+                handle_child_stopped(child, sig, pty.as_deref_mut());
                 continue;
             }
             Ok(WaitStatus::Continued(_)) => {
@@ -2119,7 +2169,7 @@ fn run_supervisor_loop(
             in_band_detach_requested,
         );
 
-        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+        match waitpid(child, Some(supervisor_poll_wait_flags())) {
             Ok(WaitStatus::StillAlive) => {
                 if let Some((deadline, timeout_cfg)) = startup_deadline {
                     let has_output = pty.as_ref().is_some_and(|p| p.has_observed_output());
@@ -2140,7 +2190,7 @@ fn run_supervisor_loop(
                 continue;
             }
             Ok(WaitStatus::Stopped(_, sig)) => {
-                debug!("Child stopped by signal {}, keeping supervisor alive", sig);
+                handle_child_stopped(child, sig, pty.as_deref_mut());
                 continue;
             }
             Ok(WaitStatus::Continued(_)) => {
@@ -3195,6 +3245,28 @@ mod tests {
     #[test]
     fn test_exec_strategy_variants() {
         assert_ne!(ExecStrategy::Direct, ExecStrategy::Supervised);
+    }
+
+    #[test]
+    fn test_job_control_stop_signals_suspend_supervisor() {
+        assert!(is_job_control_stop_signal(Signal::SIGTSTP));
+        assert!(is_job_control_stop_signal(Signal::SIGTTIN));
+        assert!(is_job_control_stop_signal(Signal::SIGTTOU));
+    }
+
+    #[test]
+    fn test_non_job_control_stop_signals_do_not_suspend_supervisor() {
+        assert!(!is_job_control_stop_signal(Signal::SIGSTOP));
+        assert!(!is_job_control_stop_signal(Signal::SIGTERM));
+        assert!(!is_job_control_stop_signal(Signal::SIGINT));
+    }
+
+    #[test]
+    fn test_supervisor_poll_wait_flags_include_stopped_children() {
+        let flags = supervisor_poll_wait_flags();
+
+        assert!(flags.contains(WaitPidFlag::WNOHANG));
+        assert!(flags.contains(WaitPidFlag::WUNTRACED));
     }
 
     #[test]
