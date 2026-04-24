@@ -200,9 +200,9 @@ pub(crate) fn group_matches_platform(group: &Group) -> bool {
 // Path expansion
 // ============================================================================
 
-/// Expand `~` to $HOME and `$TMPDIR` to the environment variable value.
+/// Expand `~`, `$HOME`, `$TMPDIR`, and XDG base directory variables.
 ///
-/// Returns an error if HOME or TMPDIR are set to non-absolute paths.
+/// Returns an error if an environment-provided base directory is non-absolute.
 pub(crate) fn expand_path(path_str: &str) -> Result<PathBuf> {
     use crate::config;
 
@@ -219,11 +219,49 @@ pub(crate) fn expand_path(path_str: &str) -> Result<PathBuf> {
     } else if let Some(rest) = path_str.strip_prefix("$TMPDIR/") {
         let tmpdir = config::validated_tmpdir()?;
         format!("{}/{}", tmpdir, rest)
+    } else if path_str == "$XDG_CONFIG_HOME" {
+        xdg_base_dir("XDG_CONFIG_HOME", ".config")?
+    } else if let Some(rest) = path_str.strip_prefix("$XDG_CONFIG_HOME/") {
+        let base = xdg_base_dir("XDG_CONFIG_HOME", ".config")?;
+        format!("{}/{}", base, rest)
+    } else if path_str == "$XDG_DATA_HOME" {
+        xdg_base_dir("XDG_DATA_HOME", ".local/share")?
+    } else if let Some(rest) = path_str.strip_prefix("$XDG_DATA_HOME/") {
+        let base = xdg_base_dir("XDG_DATA_HOME", ".local/share")?;
+        format!("{}/{}", base, rest)
+    } else if path_str == "$XDG_STATE_HOME" {
+        xdg_base_dir("XDG_STATE_HOME", ".local/state")?
+    } else if let Some(rest) = path_str.strip_prefix("$XDG_STATE_HOME/") {
+        let base = xdg_base_dir("XDG_STATE_HOME", ".local/state")?;
+        format!("{}/{}", base, rest)
+    } else if path_str == "$XDG_CACHE_HOME" {
+        xdg_base_dir("XDG_CACHE_HOME", ".cache")?
+    } else if let Some(rest) = path_str.strip_prefix("$XDG_CACHE_HOME/") {
+        let base = xdg_base_dir("XDG_CACHE_HOME", ".cache")?;
+        format!("{}/{}", base, rest)
     } else {
         path_str.to_string()
     };
 
     Ok(PathBuf::from(expanded))
+}
+
+fn xdg_base_dir(var: &str, home_relative_default: &str) -> Result<String> {
+    match std::env::var(var) {
+        Ok(value) => {
+            if !Path::new(&value).is_absolute() {
+                return Err(NonoError::EnvVarValidation {
+                    var: var.to_string(),
+                    reason: format!("must be an absolute path, got: {}", value),
+                });
+            }
+            Ok(value)
+        }
+        Err(_) => {
+            let home = crate::config::validated_home()?;
+            Ok(format!("{}/{}", home, home_relative_default))
+        }
+    }
 }
 
 /// Check whether a path resides inside the Nix store (`/nix/store`).
@@ -1717,6 +1755,74 @@ mod tests {
     }
 
     #[test]
+    fn test_expand_path_xdg_defaults() {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let env = crate::test_env::EnvVarGuard::set_all(&[
+            ("HOME", "/home/user"),
+            ("XDG_CONFIG_HOME", "/unused/config"),
+            ("XDG_DATA_HOME", "/unused/data"),
+            ("XDG_STATE_HOME", "/unused/state"),
+            ("XDG_CACHE_HOME", "/unused/cache"),
+        ]);
+        env.remove("XDG_CONFIG_HOME");
+        env.remove("XDG_DATA_HOME");
+        env.remove("XDG_STATE_HOME");
+        env.remove("XDG_CACHE_HOME");
+
+        assert_eq!(
+            expand_path("$XDG_CONFIG_HOME/mise").expect("expand config"),
+            PathBuf::from("/home/user/.config/mise")
+        );
+        assert_eq!(
+            expand_path("$XDG_DATA_HOME/mise").expect("expand data"),
+            PathBuf::from("/home/user/.local/share/mise")
+        );
+        assert_eq!(
+            expand_path("$XDG_STATE_HOME/mise").expect("expand state"),
+            PathBuf::from("/home/user/.local/state/mise")
+        );
+        assert_eq!(
+            expand_path("$XDG_CACHE_HOME/mise").expect("expand cache"),
+            PathBuf::from("/home/user/.cache/mise")
+        );
+    }
+
+    #[test]
+    fn test_expand_path_xdg_env_overrides() {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("HOME", "/home/user"),
+            ("XDG_CONFIG_HOME", "/xdg/config"),
+            ("XDG_DATA_HOME", "/xdg/data"),
+            ("XDG_STATE_HOME", "/xdg/state"),
+            ("XDG_CACHE_HOME", "/xdg/cache"),
+        ]);
+
+        assert_eq!(
+            expand_path("$XDG_CONFIG_HOME/mise").expect("expand config"),
+            PathBuf::from("/xdg/config/mise")
+        );
+        assert_eq!(
+            expand_path("$XDG_DATA_HOME/mise").expect("expand data"),
+            PathBuf::from("/xdg/data/mise")
+        );
+        assert_eq!(
+            expand_path("$XDG_STATE_HOME/mise").expect("expand state"),
+            PathBuf::from("/xdg/state/mise")
+        );
+        assert_eq!(
+            expand_path("$XDG_CACHE_HOME/mise").expect("expand cache"),
+            PathBuf::from("/xdg/cache/mise")
+        );
+    }
+
+    #[test]
     fn test_list_groups() {
         let policy = load_policy(sample_policy_json()).expect("parse failed");
         let names = list_groups(&policy);
@@ -2590,6 +2696,27 @@ mod tests {
             .map(|a| a.read.as_slice())
             .unwrap_or(&[]);
         assert_eq!(temp_paths, ["/tmp"]);
+    }
+
+    #[test]
+    fn test_mise_runtime_group_exposes_narrow_mise_paths() {
+        let policy = load_embedded_policy().expect("embedded policy must parse");
+        let group = policy
+            .groups
+            .get("mise_runtime")
+            .expect("mise_runtime group must exist");
+        let allow = group.allow.as_ref().expect("mise_runtime allow rules");
+
+        assert_eq!(allow.read, ["$XDG_CONFIG_HOME/mise"]);
+        assert!(allow.readwrite.iter().any(|p| p == "$XDG_DATA_HOME/mise"));
+        assert!(allow.readwrite.iter().any(|p| p == "$XDG_STATE_HOME/mise"));
+        assert!(allow.readwrite.iter().any(|p| p == "$XDG_CACHE_HOME/mise"));
+        assert!(allow
+            .readwrite
+            .iter()
+            .any(|p| p == "$HOME/Library/Caches/mise"));
+        assert!(!allow.readwrite.iter().any(|p| p == "$HOME/.local/share"));
+        assert!(!allow.readwrite.iter().any(|p| p == "$HOME/.cache"));
     }
 
     #[test]
