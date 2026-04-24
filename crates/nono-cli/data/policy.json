@@ -426,6 +426,20 @@
         ]
       }
     },
+    "mise_runtime": {
+      "description": "mise-en-place tool manager configuration, installs, state, and cache",
+      "allow": {
+        "read": [
+          "$XDG_CONFIG_HOME/mise"
+        ],
+        "readwrite": [
+          "$XDG_DATA_HOME/mise",
+          "$XDG_STATE_HOME/mise",
+          "$XDG_CACHE_HOME/mise",
+          "$HOME/Library/Caches/mise"
+        ]
+      }
+    },
     "claude_code_macos": {
       "description": "Claude Code macOS-specific state and credential paths",
       "platform": "macos",
@@ -856,6 +870,7 @@
           "node_runtime",
           "python_runtime",
           "rust_runtime",
+          "mise_runtime",
           "linux_sysfs_read",
           "nix_runtime",
           "git_config",

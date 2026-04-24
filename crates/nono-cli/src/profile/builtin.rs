@@ -244,6 +244,10 @@ mod tests {
         assert!(profile
             .security
             .groups
+            .contains(&"mise_runtime".to_string()));
+        assert!(profile
+            .security
+            .groups
             .contains(&"unlink_protection".to_string()));
         assert_eq!(
             profile.rollback.exclude_patterns,
